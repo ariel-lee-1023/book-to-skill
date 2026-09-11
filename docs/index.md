@@ -1,8 +1,26 @@
 ---
+description: "Turn any book, PDF or EPUB into a structured agent skill for Claude Code, GitHub Copilot CLI, Amp and Hermes Agent. Named frameworks and decision rules, loaded on demand."
+seo_title: "book-to-skill - Turn Any Book Into an AI Agent Skill"
 hide:
   - navigation
   - toc
 ---
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "book-to-skill",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "Linux, macOS, Windows",
+  "description": "Converts books and documents (PDF, EPUB, DOCX, HTML, Markdown, RTF, MOBI/AZW) into structured, on-demand agent skills for Claude Code, GitHub Copilot CLI, Amp and Hermes Agent.",
+  "url": "https://booktoskill.is-a.dev/",
+  "codeRepository": "https://github.com/virgiliojr94/book-to-skill",
+  "license": "https://opensource.org/licenses/MIT",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+  "author": { "@type": "Person", "name": "virgiliojr94", "url": "https://github.com/virgiliojr94" }
+}
+</script>
 
 # book-to-skill
 
@@ -45,16 +63,18 @@ Turn any book or document into a structured, on-demand agent skill — named fra
 
     ---
 
-    One `SKILL.md` runs on Claude Code, GitHub Copilot CLI, and Amp through the
-    open Agent Skills standard.
+    One `SKILL.md` runs on Claude Code, GitHub Copilot CLI, Amp, and Hermes Agent
+    through the open Agent Skills standard.
 
 </div>
 
 ## Install
 
-**As an agent skill** (gives you the `/book-to-skill` command in Claude Code, Copilot CLI, Amp):
+**As an agent skill** (gives you the `/book-to-skill` command in Claude Code, Copilot CLI, Amp, or Hermes Agent):
 
 ```bash
+npx skills add virgiliojr94/book-to-skill
+# or manually:
 git clone https://github.com/virgiliojr94/book-to-skill.git ~/.claude/skills/book-to-skill
 # then, in your agent session:
 /book-to-skill /path/to/book.pdf [skill-name]
@@ -63,7 +83,8 @@ git clone https://github.com/virgiliojr94/book-to-skill.git ~/.claude/skills/boo
 **As a standalone CLI** (just the text extractor, optional):
 
 ```bash
-pip install "book-to-skill[pdf,epub,docx]"
+# not on PyPI yet — pip takes it from the repository
+pip install "book-to-skill[pdf,epub,docx] @ git+https://github.com/virgiliojr94/book-to-skill.git"
 book-to-skill /path/to/book.pdf --mode text
 ```
 
@@ -71,13 +92,13 @@ book-to-skill /path/to/book.pdf --mode text
 
 <div class="grid cards" markdown>
 
--   :material-sitemap:{ .lg .middle } __[Architecture](ARCHITECTURE.md)__
+-   :material-sitemap:{ .lg .middle } __[Architecture](architecture.md)__
 
     ---
 
     How the deterministic extractor and the spec-driven generator fit together.
 
--   :material-speedometer:{ .lg .middle } __[Performance](PERFORMANCE.md)__
+-   :material-speedometer:{ .lg .middle } __[Performance](performance.md)__
 
     ---
 

@@ -1,3 +1,8 @@
+---
+description: "How book-to-skill is built: a deterministic Python extractor plus a spec-driven agent generator. Pipeline, component map, and the design tradeoffs behind both."
+seo_title: "Architecture - How book-to-skill Extracts and Generates"
+---
+
 # Architecture
 
 book-to-skill has two halves: a **deterministic extractor** (Python) and a
@@ -36,7 +41,9 @@ document into clean text + metadata; the agent turns that into a structured skil
                   ~/.copilot/skills/   GitHub Copilot CLI
                   ~/.agents/skills/    Copilot CLI or Amp (cross-agent)
                   ~/.claude/skills/    Claude Code
-                  .github|.claude|.agents/skills/  project-local
+                  $HERMES_HOME/skills/<category>/  Hermes Agent
+                  .github/skills/ | .claude/skills/ | .agents/skills/  project-local
+                  .hermes/skills/<category>/                         Hermes project-local
                   SKILL.md         core frameworks + chapter & topic index (~4K)
                   chapters/*.md    on-demand, loaded only when asked
                   glossary.md      terms
@@ -49,7 +56,7 @@ document into clean text + metadata; the agent turns that into a structured skil
 1. **Extract structure, not summaries** — named frameworks, decision rules,
    anti-patterns; never raw passages.
 2. **Compile-time over runtime** — pay navigation/structuring once; at query time
-   load only the relevant chapter. See [PERFORMANCE.md](PERFORMANCE.md).
+   load only the relevant chapter. See [Performance & Cost](performance.md).
 3. **On-demand chapters** — `SKILL.md` stays small; chapter files cost tokens only
    when read.
 4. **Front-loaded `SKILL.md`** — most important content first (compaction truncates
@@ -68,7 +75,7 @@ document into clean text + metadata; the agent turns that into a structured skil
 | `book_to_skill/dependencies.py` | optional-dependency probing + `--check` |
 | `book_to_skill/sanitize.py` | strips zero-width / Unicode-tag-block characters from extracted text (see Security) |
 | `tools/discovery_tax.py` | measures token cost vs context-dump / discovery loop |
-| `tools/validate_skill.py` | checks a generated SKILL.md against host rules (`--lens claude\|copilot\|amp`) |
+| `tools/validate_skill.py` | checks a generated SKILL.md against host rules (`--lens claude\|copilot\|amp\|hermes`) |
 | `tools/scan_generated_skill.py` | advisory prompt-injection scan of a generated skill (see Security) |
 | `SKILL.md` | the generator spec (Steps 0–10 + fold-in workflow) |
 
