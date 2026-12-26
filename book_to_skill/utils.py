@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
 import statistics
 import sys
+import tempfile
+from collections import Counter
+
 import shutil
 import zipfile
 from pathlib import Path
@@ -35,12 +39,17 @@ from book_to_skill.parsers.docx import extract_docx
 from book_to_skill.parsers.rtf import extract_rtf
 from book_to_skill.parsers.calibre import extract_with_ebook_convert
 from book_to_skill.parsers.pdf import (
+    _PART_HEADER,
     extract_with_docling,
     extract_with_pdftotext,
     extract_with_pypdf,
     extract_with_pdfminer,
+    extract_pypdf_page_records,
     looks_image_only,
     count_pages,
+    count_pdf_images,
+    pdf_outline_titles,
+    pdf_outline_all_titles,
 )
 from book_to_skill.parsers.epub import (
     extract_with_ebooklib,
@@ -51,9 +60,20 @@ from book_to_skill.parsers.epub import (
 from book_to_skill.sanitize import sanitize_extracted_text
 
 
-# Covers and decorative assets are common in prose EPUBs, so only surface the
-# omission when the archive contains more than five images.
-_EPUB_IMAGE_NOTICE_THRESHOLD = 5
+# Covers and decorative assets are common in prose books, so only surface the
+# omission when the source contains more than five images.
+_IMAGE_NOTICE_THRESHOLD = 5
+
+
+def report_dropped_images(filename: str, images_dropped: int | None) -> int | None:
+    """Warn when a source holds enough images that their loss matters."""
+    if images_dropped is not None and images_dropped > _IMAGE_NOTICE_THRESHOLD:
+        print(
+            f"  [warn] {filename} contains {images_dropped} image(s); "
+            "their content is not extracted",
+            file=sys.stderr,
+        )
+    return images_dropped
 
 
 # CJK codepoints: ideographs + extensions, kana, hangul, CJK punctuation, and
@@ -115,6 +135,27 @@ _EXPLICIT_CHAPTER = re.compile(
 # “Chapter 8 are relevant...”) is prose / a cross-reference, not a heading.
 # The uppercase class is À-Þ so titles starting with Ü/Û (common in German, e.g. “Überblick”) are recognized.
 _HEADING_TAIL = re.compile(r"^\s*$|^\s*[.:\-—–]|^\s+(?![a-z])")
+# Same tail once a Markdown/AsciiDoc marker has been stripped. A lowercase word
+# there is the title ("## Chapter 1 title"), not the bare-line cross-reference
+# the guard above exists to reject ("Chapter 6 explores...").
+_MARKED_LOWER_TITLE = re.compile(r"^\s+\S")
+# A tail that opens with a sentence period — "Chapter 4. References are
+# indicated by the `&` symbol…", "Chapter 17.) We have seen…" — is prose wrapped
+# at the column limit, unless it reads like a title. Two shapes, measured on the
+# Rust Book sources (rust-lang/book, MIT OR Apache-2.0, 112 files) where the
+# numeric scan accepted 13 lines and every one of them was prose or code:
+#   * a clause of 10-14 words ("Chapter 4. References are indicated by the `&`
+#     symbol and borrow the value they"), and
+#   * a bare "Chapter 6." ending a sentence that began on the line above.
+# The longest period-tail heading in this repository's fixtures and tests is 5
+# words ("Chapter 1. Introduction to Building AI"). (Issue #237)
+_PERIOD_TAIL = re.compile(r"^\s*\.[)\"'”’\]]*(\s|$)")
+_TAIL_WORD = re.compile(r"[^\s]*[0-9A-Za-z][^\s]*")
+_TITLE_TAIL_MAX_WORDS = 8
+# A line that ends a sentence / paragraph. When the line above does NOT end like
+# this, the next line continues it instead of starting a heading.
+_SENTENCE_END = re.compile(r"[.!?…:;\"'”’)\]]\s*$")
+
 
 # Roman-numeral chapter heading: "I: Loomings", "II. The Carpet-Bag".
 # Uppercase alone at line start is safe — no common English word is a valid
@@ -198,6 +239,120 @@ _BN_CHAPTER = re.compile(
     rf"^\s*(?:#{{1,6}}\s+)?অধ্যায়\s*([0-9{_BN_DIGITS}]+)\b"
 )
 
+# Odia chapter headings: "ଅଧ୍ୟାୟ 1", "ଅଧ୍ୟାୟ ୧", "## ଅଧ୍ୟାୟ 2".
+# ଅଧ୍ୟାୟ ("chapter") + a number. Grouped next to Bengali because both are
+# Eastern Brahmic and the words look alike, but the scripts occupy separate
+# blocks (Odia U+0B00-U+0B7F, Bengali U+0980-U+09FF), so the two patterns
+# cannot see each other's text. Odia digits (U+0B66-U+0B6F) are positional, so
+# only a digit remap is needed. Requiring a number keeps prose that merely uses
+# an inflected form ("ଅଧ୍ୟାୟରେ", a locative suffix) from matching.
+_OR_DIGITS = "୦-୯"
+_OR_DIGIT_MAP = str.maketrans("୦୧୨୩୪୫୬୭୮୯", "0123456789")
+_OR_CHAPTER = re.compile(
+    rf"^\s*(?:#{{1,6}}\s+)?ଅଧ୍ୟାୟ\s*([0-9{_OR_DIGITS}]+)\b"
+)
+
+# Tamil chapter headings: "அத்தியாயம் 1", "அத்தியாயம் ௧", "## அத்தியாயம் 2".
+# அத்தியாயம் ("chapter") + a number. Tamil digits (U+0BE6-U+0BEF) are positional
+# like the Devanagari/Bengali blocks above, so only a digit remap is needed.
+# Optional Markdown "#" prefix. Requiring a number keeps prose that merely uses
+# the word (or an inflected form like "அத்தியாயத்தில்", which is a different stem)
+# from matching.
+_TA_DIGITS = "௦-௯"
+_TA_DIGIT_MAP = str.maketrans("௦௧௨௩௪௫௬௭௮௯", "0123456789")
+_TA_CHAPTER = re.compile(
+    rf"^\s*(?:#{{1,6}}\s+)?அத்தியாயம்\s*([0-9{_TA_DIGITS}]+)\b"
+)
+
+# Sinhala chapter headings: "පරිච්ඡේදය 1", "අධ්‍යාය ෨", "## පරිච්ඡේදය 2".
+# Two words are used: පරිච්ඡේදය and the Sanskrit loan අධ්‍යාය. Grouped next to
+# Tamil as the other Sri Lankan script. Modern Sinhala prints numbers with ASCII
+# digits; the Lith digits (U+0DE6-U+0DEF) are included for historical texts,
+# remapped like the other Indic blocks.
+#
+# The joiner in අධ්‍යාය is matched optionally, and that is deliberate: the word
+# carries a ZERO WIDTH JOINER inside its ධ්‍ය conjunct, but
+# sanitize_extracted_text() strips U+200D before detect_structure() ever runs, so
+# the spelling that reaches this pattern has no joiner even though every real
+# source file has one. "\u200d?" matches both, which keeps the pattern working
+# for callers that reach _chapter_number() without sanitizing first.
+#
+# අධ්‍යාය shares its transliteration with Devanagari अध्याय, Gujarati અધ્યાય and
+# Gurmukhi ਅਧਿਆਇ, but Sinhala occupies U+0D80-U+0DFF and none of those blocks
+# overlap it, so the matchers cannot see each other's text. Requiring a number
+# keeps prose that merely inflects a word ("පරිච්ඡේදයේ", "අධ්‍යායේ") from matching.
+_SI_DIGITS = "෦-෯"
+_SI_DIGIT_MAP = str.maketrans("෦෧෨෩෪෫෬෭෮෯", "0123456789")
+_SI_CHAPTER = re.compile(
+    rf"^\s*(?:#{{1,6}}\s+)?(?:පරිච්ඡේදය|අධ්\u200d?යාය)\s*([0-9{_SI_DIGITS}]+)\b"
+)
+
+# Telugu chapter headings: "అధ్యాయము 1", "అధ్యాయం ౧", "## అధ్యాయం 2".
+# The chapter word has two common spellings — అధ్యాయము (formal) and అధ్యాయం
+# (modern), sharing the stem అధ్యాయ — so both endings are matched. Telugu digits
+# (U+0C66-U+0C6F) are positional like the other Indic blocks above, so only a
+# digit remap is needed. Requiring the full word then a number keeps prose (or an
+# inflected form like "అధ్యాయంలో", a different suffix) from matching.
+_TE_DIGITS = "౦-౯"
+_TE_DIGIT_MAP = str.maketrans("౦౧౨౩౪౫౬౭౮౯", "0123456789")
+_TE_CHAPTER = re.compile(
+    rf"^\s*(?:#{{1,6}}\s+)?అధ్యాయ(?:ము|ం)\s*([0-9{_TE_DIGITS}]+)\b"
+)
+
+# Kannada chapter headings: "ಅಧ್ಯಾಯ 1", "ಅಧ್ಯಾಯ ೧", "## ಅಧ್ಯಾಯ 2".
+# ಅಧ್ಯಾಯ ("chapter") + a number. Kannada digits (U+0CE6-U+0CEF) are positional
+# like the other Indic blocks above, so only a digit remap is needed. Requiring
+# the word then a number keeps prose that merely uses an inflected form
+# ("ಅಧ್ಯಾಯದಲ್ಲಿ", a case suffix) from matching.
+_KN_DIGITS = "೦-೯"
+_KN_DIGIT_MAP = str.maketrans("೦೧೨೩೪೫೬೭೮೯", "0123456789")
+_KN_CHAPTER = re.compile(
+    rf"^\s*(?:#{{1,6}}\s+)?ಅಧ್ಯಾಯ\s*([0-9{_KN_DIGITS}]+)\b"
+)
+
+# Malayalam chapter headings: "അധ്യായം 1", "അധ്യായം ൧", "## അദ്ധ്യായം 2".
+# The chapter word has two common spellings — അധ്യായം (modern) and അദ്ധ്യായം
+# (older ദ്ധ orthography), differing only in that conjunct — so both stems are
+# matched. Malayalam digits (U+0D66-U+0D6F) are positional like the other Indic
+# blocks above, so only a digit remap is needed. Requiring the full word
+# (including the final ം) then a number keeps prose that merely uses an
+# inflected form like "അധ്യായത്തിൽ" from matching.
+_ML_DIGITS = "൦-൯"
+_ML_DIGIT_MAP = str.maketrans("൦൧൨൩൪൫൬൭൮൯", "0123456789")
+_ML_CHAPTER = re.compile(
+    rf"^\s*(?:#{{1,6}}\s+)?അ(?:ധ്|ദ്ധ്)യായം\s*([0-9{_ML_DIGITS}]+)\b"
+)
+
+# Gujarati chapter headings: "પ્રકરણ 1", "અધ્યાય ૧", "## પ્રકરણ 2".
+# Gujarati uses two distinct words for "chapter" — પ્રકરણ (common in modern
+# books) and અધ્યાય (classical/religious) — so both are matched. અધ્યાય shares
+# its transliteration with Devanagari अध्याय (the Hindi block above) but not its
+# codepoints (U+0A85.. vs U+0905..), so the two scripts cannot collide. Gujarati
+# digits (U+0AE6-U+0AEF) are positional like the other Indic blocks above, so
+# only a digit remap is needed. Unlike Malayalam, an inflected form keeps the
+# whole word ("પ્રકરણમાં" is the word + માં), so requiring a number right after
+# it is what keeps prose from matching.
+_GU_DIGITS = "૦-૯"
+_GU_DIGIT_MAP = str.maketrans("૦૧૨૩૪૫૬૭૮૯", "0123456789")
+_GU_CHAPTER = re.compile(
+    rf"^\s*(?:#{{1,6}}\s+)?(?:પ્રકરણ|અધ્યાય)\s*([0-9{_GU_DIGITS}]+)\b"
+)
+
+# Punjabi (Gurmukhi) chapter headings: "ਕਾਂਡ 1", "ਅਧਿਆਇ ੧", "## ਕਾਂਡ 2".
+# Like Gujarati above, Punjabi uses two distinct words for "chapter" — ਕਾਂਡ
+# (usual in books) and ਅਧਿਆਇ — so both are matched. ਅਧਿਆਇ resembles Gujarati
+# અધ્યાય and Devanagari अध्याय but the scripts are disjoint (Gurmukhi
+# U+0A00-U+0A7F, Gujarati U+0A80-U+0AFF, Devanagari U+0900-U+097F), so none of
+# the three patterns can see another's text. Gurmukhi digits (U+0A66-U+0A6F) are
+# positional, so only a digit remap is needed. Requiring a number right after
+# the word keeps prose from matching, whether it follows the word with a
+# postposition ("ਕਾਂਡ ਵਿੱਚ") or inflects it ("ਕਾਂਡਾਂ").
+_PA_DIGITS = "੦-੯"
+_PA_DIGIT_MAP = str.maketrans("੦੧੨੩੪੫੬੭੮੯", "0123456789")
+_PA_CHAPTER = re.compile(
+    rf"^\s*(?:#{{1,6}}\s+)?(?:ਕਾਂਡ|ਅਧਿਆਇ)\s*([0-9{_PA_DIGITS}]+)\b"
+)
+
 # Russian (Cyrillic) chapter headings: "Глава 1", "ГЛАВА 12", "## Глава 2".
 # "Глава" ("chapter") + a number. Cyrillic uses ordinary Arabic digits, so —
 # unlike the Devanagari/Bengali blocks above — no digit remap is needed. A
@@ -206,6 +361,50 @@ _BN_CHAPTER = re.compile(
 # there. Requiring whitespace then a number keeps prose that merely uses an
 # inflected form ("В этой главе…", "Главная страница") from matching.
 _RU_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?глава\s+([0-9]+)\b", re.IGNORECASE)
+
+# Greek chapter headings: "Κεφάλαιο 1", "ΚΕΦΑΛΑΙΟ 12", "## Κεφάλαιο 2".
+# "Κεφάλαιο" ("chapter") + a number. Greek uses ordinary Arabic digits, so — like
+# the Russian block above — no digit remap is needed. The 4th letter is written
+# [άα] because all-caps Greek drops the accent ("ΚΕΦΑΛΑΙΟ" has plain Α, not Ά),
+# and case-folding alone would not bridge Ά↔Α. Requiring whitespace then a number
+# keeps prose that merely uses the word (also "capital", "Το κεφάλαιο αυτό…") from
+# matching.
+_EL_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?κεφ[άα]λαιο\s+([0-9]+)\b", re.IGNORECASE)
+
+# Hebrew chapter headings: "פרק 1", "פרק 12", "## פרק 2".
+# פרק ("chapter") + a number. Hebrew is unicameral and uses ordinary Arabic
+# digits, so neither case folding nor a digit remap is needed. Being right-to-left
+# does not affect the pattern: the regex reads the logical order stored in the
+# file, which is פ-ר-ק then the number, and sanitize_extracted_text() removes any
+# bidi wrapper (RLM/RLE/PDF) before detect_structure() sees the line. Requiring
+# whitespace then a number keeps prose from matching — the word also means
+# "joint", and the prefixed and plural forms ("בפרק", "פרקים") are not followed by
+# a number. Gematria numbering ("פרק א"), common in religious texts, is a separate
+# letter-to-number mapping and is deliberately not handled here.
+_HE_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?פרק\s+([0-9]+)\b")
+
+# Armenian chapter headings: "Գլուխ 1", "ԳԼՈՒԽ 12", "## Գլուխ 2".
+# "Գլուխ" ("chapter") + a number, with ordinary Arabic digits so no remap is
+# needed. Armenian is bicameral and — unlike Greek above — its case mapping
+# round-trips exactly ("Գլուխ".upper() == "ԳԼՈՒԽ" letter for letter), so plain
+# re.IGNORECASE is enough and no letter class is required. The word also means
+# "head", so requiring *whitespace* then a number does the guarding: an
+# inflected form elides the ու stem vowel ("գլխում") and so shares no prefix,
+# and the plural keeps the word intact, which is why \s+ matters — it stops
+# "Գլուխներ 5" ("chapters 5") from reading as chapter 5.
+_HY_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?գլուխ\s+([0-9]+)\b", re.IGNORECASE)
+
+# Georgian chapter headings: "თავი 1", "ᲗᲐᲕᲘ 12", "## თავი 2".
+# "თავი" ("chapter") + a number, with ordinary Arabic digits so no remap is
+# needed. Georgian reads as unicameral but has a second case: the Mtavruli
+# capitals (U+1C90-U+1CBF) used for all-caps styling, which Unicode pairs with
+# Mkhedruli, so re.IGNORECASE bridges them ("თავი".upper() == "ᲗᲐᲕᲘ") and no
+# explicit alternation is needed. Like Armenian "Գլուխ" above the word also means
+# "head", so requiring whitespace then a number does the guarding: an inflected
+# form changes the ending ("თავში", "in the chapter") and the plural keeps the
+# word intact, which is why \s+ matters — it stops "თავები 5" ("chapters 5")
+# from reading as chapter 5.
+_KA_CHAPTER = re.compile(r"^\s*(?:#{1,6}\s+)?თავი\s+([0-9]+)\b", re.IGNORECASE)
 
 # Korean chapter headings: "제1장 총칙", "## 제4장 근로시간과 휴식", "제6장의2 …".
 # 제 + Arabic numeral + a classifier (장 chapter / 편 part / 절 section / 관
@@ -249,13 +448,39 @@ _FA_TEENS = (
     "یازدهم", "دوازدهم", "سیزدهم", "چهاردهم", "پانزدهم",
     "شانزدهم", "هفدهم", "هجدهم", "نوزدهم",
 )
-_FA_ONES_SET = frozenset(_FA_ONES)
+# Arabic chapter headings: "الفصل 1", "الفصل ١", "الفصل الأول", "الباب الثالث", "باب ٢".
+# Arabic reuses the Persian matcher above rather than getting its own: the two
+# languages share the script *and* the chapter word فصل, so no block test can
+# separate them the way the Brahmic patterns separate Odia from Bengali. What
+# Arabic adds is the definite article — "الفصل" is the standard heading form
+# and ال is exactly what the Persian label did not accept — plus باب ("gate"),
+# the chapter word in classical and religious works.
+#
+# Spelling variants (أ/إ/آ written as ا, ى as ي) are folded by _AR_FOLD rather
+# than enumerated, so the table stays one entry per number. The fold is
+# codepoint-for-codepoint, so match offsets stay valid, and it cannot disturb
+# Persian: no Persian ordinal key contains any of those four letters, and
+# Persian's ی (U+06CC) is a different codepoint from Arabic's ي (U+064A).
+#
+# Ceiling: 1-20. The compound forms above that ("الحادي والعشرون") follow
+# the same loop shape as the Persian compounds if a corpus ever needs them.
+_AR_ONES = (
+    "الاول", "الثاني", "الثالث", "الرابع", "الخامس",
+    "السادس", "السابع", "الثامن", "التاسع", "العاشر",
+)
+# 11-19 reuse the ones + عشر, except that 11 is الحادي, not الاول.
+_AR_TEEN_ONES = ("الحادي",) + _AR_ONES[1:9]
+_AR_FOLD = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي"})
+
+# 1-10 in either language: short enough to prefix an ordinary word
+# ("فصل اولیه", "الفصل الاولى"), so these require a separator after them.
+_FA_ONES_SET = frozenset(_FA_ONES + _AR_ONES)
 # After a short (1–10) word ordinal: end, whitespace, punctuation, or ZWNJ.
 _FA_SHORT_ORDINAL_TAIL = re.compile(r"^(?:$|\s|[.:\-—–：]|\u200c)")
 
 
 def _fa_ordinal_map() -> dict[str, int]:
-    """Persian chapter ordinals 1–34, including common spelling variants."""
+    """Persian ordinals 1–34 and Arabic ordinals 1–20, with spelling variants."""
     m: dict[str, int] = {}
     for i, w in enumerate(_FA_ONES, 1):
         m[w] = i
@@ -270,20 +495,34 @@ def _fa_ordinal_map() -> dict[str, int]:
     for i, w in enumerate(_FA_COMPOUND_ONES, 1):
         m[f"بیست و {w}"] = 20 + i
         m[f"سی و {w}"] = 30 + i
+    # Arabic ordinals 1-20, in the folded spelling _AR_FOLD produces.
+    for i, w in enumerate(_AR_ONES, 1):
+        m[w] = i
+    for i, w in enumerate(_AR_TEEN_ONES, 11):
+        m[f"{w} عشر"] = i
+    m["العشرون"] = 20
+    m["العشرين"] = 20  # oblique form, equally common in headings
+    # sanitize_extracted_text() strips U+200C (it is a prompt-injection spacer)
+    # before detect_structure() runs, so a key spelled with a ZWNJ can never be
+    # reached through the pipeline. Register the stripped spelling of every such
+    # key as well, so both the typographic form and what detection actually
+    # receives resolve to the same chapter number.
+    for key, value in list(m.items()):
+        m.setdefault(key.replace("\u200c", ""), value)
     return m
 
 
 _FA_ORDINALS = _fa_ordinal_map()
 # Longest first so "چهاردهم" wins over "چهارم", "بیست و یکم" over nothing shorter.
 _FA_ORDINAL_KEYS = sorted(_FA_ORDINALS, key=len, reverse=True)
-_FA_LABEL_REST = re.compile(r"^\s*(?:فصل|بخش)\s+(.*)$")
+_FA_LABEL_REST = re.compile(r"^\s*(?:ال)?(?:فصل|بخش|باب)\s+(.*)$")
 _FA_DIGIT_HEAD = re.compile(rf"^([0-9{_FA_DIGITS}]+)(.*)$")
 # Digit form: same idea as the Korean trailing guard (no Latin case to lean on).
 _FA_DIGIT_TAIL = re.compile(r"^(?:\s*$|[.:\-—–：]|\s+\S)")
 
 
 def _fa_chapter_number(s: str) -> int | None:
-    """Return a Persian chapter number (1–99 digits / 1–34 words) or None."""
+    """Return a Persian/Arabic chapter number (1–99 digits / word ordinal) or None."""
     m = _FA_LABEL_REST.match(s)
     if not m:
         return None
@@ -294,6 +533,7 @@ def _fa_chapter_number(s: str) -> int | None:
         if 1 <= n <= 99 and _FA_DIGIT_TAIL.match(dm.group(2)) is not None:
             return n
         return None
+    rest = rest.translate(_AR_FOLD)
     for key in _FA_ORDINAL_KEYS:
         if not rest.startswith(key):
             continue
@@ -323,6 +563,50 @@ _TOC_PATTERN = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+# Structural extraction sees every heading at the selected depth, including
+# the book's framing sections. These whole-title guards remove only conventional
+# front/back matter; instructional titles such as "Indexing Strategies" and
+# "Glossary of Terms" must remain chapters.
+_FRONT_MATTER_HEADERS = (
+    "cover",
+    "preface",
+    "foreword",
+    "acknowledgements",
+    "acknowledgments",
+    "dedication",
+    "copyright",
+    "epigraph",
+    "prologue",
+)
+_BACK_MATTER_HEADERS = (
+    "bibliography",
+    "references",
+    "works cited",
+    "further reading",
+    "index",
+    "glossary",
+    "notes",
+    "endnotes",
+    "footnotes",
+    "colophon",
+    "about the author",
+    "about the authors",
+)
+_NON_CHAPTER_HEADERS = frozenset((*_FRONT_MATTER_HEADERS, *_BACK_MATTER_HEADERS))
+_NON_CHAPTER_PREFIX = re.compile(r"^(?:appendix|appendices)\b", re.IGNORECASE)
+
+
+def _is_non_chapter_section(title: str) -> bool:
+    """Return whether *title* is conventional book framing, not a chapter."""
+    normalized = title.strip()
+    return (
+        normalized.casefold() in _NON_CHAPTER_HEADERS
+        or bool(_TOC_PATTERN.fullmatch(normalized))
+        or bool(_NON_CHAPTER_PREFIX.match(normalized))
+        or bool(_PART_HEADER.match(normalized))
+    )
+
+
 # ATX-style heading: "# Title", "## Section", AsciiDoc "= Title", "== Section".
 # The required space after the marker distinguishes an AsciiDoc "== X" from a
 # reStructuredText underline "=====" (no space) — the latter is intentionally
@@ -348,19 +632,25 @@ def _closed_fence_line_numbers(lines: list[str]) -> set[int]:
     Counting a handful of code lines as prose is a far cheaper mistake than
     losing most of a book's structure.
 
-    The closing fence must use the SAME character as its opener, per CommonMark,
-    so a "```" block is no longer terminated by an unrelated "~~~" line.
+    Per CommonMark, a closer must use the same character, be at least as long
+    as its opener, and have no trailing info string. A longer fence can then
+    safely contain examples of shorter fences without exposing sample headings.
     """
     inside: set[int] = set()
     opener: tuple[str, int] | None = None
     for index, line in enumerate(lines):
-        match = _CODE_FENCE.match(line.strip())
+        stripped = line.strip()
+        match = _CODE_FENCE.match(stripped)
         if not match:
             continue
         marker = match.group(1)
         if opener is None:
-            opener = (marker[0], index)
-        elif marker[0] == opener[0]:
+            opener = (marker, index)
+        elif (
+            marker[0] == opener[0][0]
+            and len(marker) >= len(opener[0])
+            and not stripped[match.end():]
+        ):
             # Include both fence marker lines themselves.
             inside.update(range(opener[1], index + 1))
             opener = None
@@ -380,7 +670,7 @@ _MIN_NUMBERED_BODY_CHARS = 200
 
 
 def _numbered_titles_are_structural(
-    entries: list[tuple[str, int]], heading_lines: list[int], lines: list[str]
+    entries: list[tuple[str, int, str]], heading_lines: list[int], lines: list[str]
 ) -> bool:
     """Decide whether digit-led titles at one depth are chapters or list items.
 
@@ -394,15 +684,15 @@ def _numbered_titles_are_structural(
         return False
     ordered = sorted(heading_lines)
     bodies = []
-    for _, index in entries:
+    for _, index, _ in entries:
         after = [ln for ln in ordered if ln > index]
         end = after[0] if after else len(lines)
         bodies.append(sum(len(ln) for ln in lines[index + 1:end]))
     return statistics.median(bodies) >= _MIN_NUMBERED_BODY_CHARS
 
 
-def _structural_chapter_count(text: str) -> int:
-    """Count chapter-like structural headings in Markdown/AsciiDoc/RST sources.
+def _structural_chapter_headings(text: str) -> list[str]:
+    """Return chapter-like structural headings in Markdown/AsciiDoc/RST sources.
 
     Recognizes ATX headings ("# Title", "== Section") and setext/RST underline
     headings (a title line directly above a row of "=" or "-"). Groups distinct
@@ -418,11 +708,14 @@ def _structural_chapter_count(text: str) -> int:
     not match).
     """
     lines = text.splitlines()
-    levels: dict[int, set[str]] = {}
+    # Map normalized titles to their original representation. Dict insertion
+    # order makes the returned sample match the source order while preserving
+    # the previous case-insensitive de-duplication behavior.
+    levels: dict[int, dict[str, str]] = {}
     # Digit-led titles are held back and judged per depth at the end (see
     # _numbered_titles_are_structural): "## 1. Introduction" and "## 5 Setup"
     # are the same string shape, so the line alone cannot decide.
-    numbered: dict[int, list[tuple[str, int]]] = {}
+    numbered: dict[int, list[tuple[str, int, str]]] = {}
     heading_lines: list[int] = []
     fenced = _closed_fence_line_numbers(lines)
     prev = ""  # previous non-fence line (stripped); a setext title candidate
@@ -447,8 +740,9 @@ def _structural_chapter_count(text: str) -> int:
             and re.search(r"\w", prev)
         ):
             depth = 1 if s[0] == "=" else 2
-            levels.setdefault(depth, set()).add(prev.lower())
             heading_lines.append(index)
+            if not _is_non_chapter_section(prev):
+                levels.setdefault(depth, {}).setdefault(prev.casefold(), prev)
             prev = ""
             continue
         # ATX heading ("# Title", "== Section").
@@ -459,26 +753,38 @@ def _structural_chapter_count(text: str) -> int:
             # Reject empty and all-punctuation ("=====" table-border) titles.
             if title and re.search(r"\w", title):
                 heading_lines.append(index)
-                if title[0].isdigit():
-                    numbered.setdefault(depth, []).append((title, index))
-                else:
-                    levels.setdefault(depth, set()).add(title)
+                if not _is_non_chapter_section(title):
+                    if title[0].isdigit():
+                        numbered.setdefault(depth, []).append((title, index, s))
+                    else:
+                        levels.setdefault(depth, {}).setdefault(title, s)
             # An ATX heading line is not a setext title for the next line.
             prev = ""
             continue
         prev = s
     for depth, entries in numbered.items():
         if _numbered_titles_are_structural(entries, heading_lines, lines):
-            levels.setdefault(depth, set()).update(title for title, _ in entries)
+            level = levels.setdefault(depth, {})
+            for title, _, sample in entries:
+                level.setdefault(title, sample)
     if not levels:
-        return 0
+        return []
     for depth in sorted(levels):
         if len(levels[depth]) >= 2:
-            return len(levels[depth])
+            return list(levels[depth].values())
     # No level has >= 2 distinct headings: a thin doc (e.g. one heading per
     # level). Count them all — this path runs only as a fallback when numeric
     # chapter detection already found zero, so it cannot inflate real books.
-    return sum(len(titles) for titles in levels.values())
+    return [
+        title
+        for depth in sorted(levels)
+        for title in levels[depth].values()
+    ]
+
+
+def _structural_chapter_count(text: str) -> int:
+    """Count chapter-like structural headings in Markdown/AsciiDoc/RST sources."""
+    return len(_structural_chapter_headings(text))
 
 
 def _cn_numeral_to_int(s: str) -> int | None:
@@ -527,9 +833,36 @@ def _roman_to_int(s: str) -> int | None:
     return total if _int_to_roman(total) == s else None
 
 
-def _match_chapter_number(line: str) -> int | None:
+def _is_prose_period_tail(tail: str, prev_line: str | None) -> bool:
+    """True when a period tail is a wrapped sentence, not a title.
+
+    The context decides first: a line that stands on its own (nothing above it,
+    or the line above ends a sentence) keeps its heading. When the paragraph
+    continues into the line, the tail must read like a title — a bare
+    "Chapter 6." and a clause of more than `_TITLE_TAIL_MAX_WORDS` words are the
+    sentence that wrapped. (Issue #237)
+    """
+    if not _PERIOD_TAIL.match(tail):
+        return False
+    if not prev_line or _SENTENCE_END.search(prev_line):
+        return False
+    words = _TAIL_WORD.findall(tail)
+    return not words or len(words) > _TITLE_TAIL_MAX_WORDS
+
+
+def _match_chapter_number(
+    line: str, prev_line: str | None = None, heading_marked: bool = False
+) -> int | None:
     """Return the chapter number if the line is a genuine chapter heading,
     with no Markdown/AsciiDoc heading prefix (the caller strips it first).
+
+    `prev_line` is the line directly above (None when it is blank or inside a
+    fenced block); it is consulted only for a bare period tail. `heading_marked`
+    says the line carried an explicit "#"/"==" prefix before it was stripped —
+    an explicit heading is trusted as it stands, so "## Chapter 4. References
+    are indicated by the `&` symbol…" keeps counting, including a sentence-case
+    title such as "## Chapter 1 title". The same lowercase tail on a bare line
+    stays prose. (Issue #237)
     """
     # Normalize Kangxi-radical numerals (⼀⼆⼋⼗) to ideographs so Chinese
     # ebooks that encode chapter numbers in the U+2F00 block are detected.
@@ -543,12 +876,23 @@ def _match_chapter_number(line: str) -> int | None:
     #
     # Require at least two spaces after the chapter number. This avoids
     # treating ordinary numbered list items such as "1. Item" as chapters.
-    plain = re.match(r"^([1-9]\d{0,2})\s{2,}\S", s)
-    if plain:
+    #
+    # A unified-diff hunk line starts with exactly that shape
+    # ("1  + use crate::trpl::StreamExt;", "12  - use std::io::prelude::*;").
+    # Its first non-space character is the diff marker, which no chapter title
+    # starts with, so the marker decides. Fenced blocks are skipped by the
+    # caller; this covers code that arrives without fences. (Issue #237)
+    plain = re.match(r"^([1-9]\d{0,2})\s{2,}(\S)", s)
+    if plain and plain.group(2) not in "+-":
         return int(plain.group(1))
 
     m = _EXPLICIT_CHAPTER.match(s)
-    if m and _HEADING_TAIL.match(m.group("rest")):
+    if m and (
+        _HEADING_TAIL.match(m.group("rest"))
+        or (heading_marked and _MARKED_LOWER_TITLE.match(m.group("rest")))
+    ):
+        if not heading_marked and _is_prose_period_tail(m.group("rest"), prev_line):
+            return None
         if m.group(1):
             return int(m.group(1))
         return _roman_to_int(m.group("roman").upper())
@@ -572,9 +916,45 @@ def _match_chapter_number(line: str) -> int | None:
     bm = _BN_CHAPTER.match(s)
     if bm:
         return int(bm.group(1).translate(_BN_DIGIT_MAP))
+    orm = _OR_CHAPTER.match(s)
+    if orm:
+        return int(orm.group(1).translate(_OR_DIGIT_MAP))
+    tam = _TA_CHAPTER.match(s)
+    if tam:
+        return int(tam.group(1).translate(_TA_DIGIT_MAP))
+    sim = _SI_CHAPTER.match(s)
+    if sim:
+        return int(sim.group(1).translate(_SI_DIGIT_MAP))
+    tem = _TE_CHAPTER.match(s)
+    if tem:
+        return int(tem.group(1).translate(_TE_DIGIT_MAP))
+    knm = _KN_CHAPTER.match(s)
+    if knm:
+        return int(knm.group(1).translate(_KN_DIGIT_MAP))
+    mlm = _ML_CHAPTER.match(s)
+    if mlm:
+        return int(mlm.group(1).translate(_ML_DIGIT_MAP))
+    gum = _GU_CHAPTER.match(s)
+    if gum:
+        return int(gum.group(1).translate(_GU_DIGIT_MAP))
+    pam = _PA_CHAPTER.match(s)
+    if pam:
+        return int(pam.group(1).translate(_PA_DIGIT_MAP))
     rum = _RU_CHAPTER.match(s)
     if rum:
         return int(rum.group(1))
+    elm = _EL_CHAPTER.match(s)
+    if elm:
+        return int(elm.group(1))
+    hem = _HE_CHAPTER.match(s)
+    if hem:
+        return int(hem.group(1))
+    hym = _HY_CHAPTER.match(s)
+    if hym:
+        return int(hym.group(1))
+    kam = _KA_CHAPTER.match(s)
+    if kam:
+        return int(kam.group(1))
 
     km = _KO_CHAPTER.match(s)
     if km:
@@ -587,22 +967,38 @@ def _match_chapter_number(line: str) -> int | None:
     return None
 
 
-def _chapter_number(line: str) -> int | None:
+def _chapter_number(line: str, prev_line: str | None = None) -> int | None:
     """Return the chapter number if the line is a genuine chapter heading.
+
+    `prev_line` is the line directly above (None when it is blank or inside a
+    fenced block); see `_match_chapter_number` for how it is used.
 
     Handles Arabic ("Chapter 5", "Capítulo 5: ..."), Roman-numeral
     ("I: Loomings", "## i. introduction", "II. The Carpet-Bag"),
     Chinese ("第三章 …", "## 一 · …", "## 第一讲"), Thai ("บทที่ 3",
     "## บทที่ ๑"), Hindi ("अध्याय 1", "अध्याय १", "## अध्याय 2"),
     Bengali ("অধ্যায় 1", "অধ্যায় ১", "## অধ্যায় 2"),
+    Odia ("ଅଧ୍ୟାୟ 1", "ଅଧ୍ୟାୟ ୧", "## ଅଧ୍ୟାୟ 2"),
+    Tamil ("அத்தியாயம் 1", "அத்தியாயம் ௧", "## அத்தியாயம் 2"),
+    Sinhala ("පරිච්ඡේදය 1", "අධ්‍යාය ෨", "## පරිච්ඡේදය 2"),
+    Telugu ("అధ్యాయము 1", "అధ్యాయం ౧", "## అధ్యాయం 2"),
+    Kannada ("ಅಧ್ಯಾಯ 1", "ಅಧ್ಯಾಯ ೧", "## ಅಧ್ಯಾಯ 2"),
+    Malayalam ("അധ്യായം 1", "അധ്യായം ൧", "## അദ്ധ്യായം 2"),
+    Gujarati ("પ્રકરણ 1", "અધ્યાય ૧", "## પ્રકરણ 2"),
+    Punjabi ("ਕਾਂਡ 1", "ਅਧਿਆਇ ੧", "## ਕਾਂਡ 2"),
     Russian ("Глава 1", "ГЛАВА 12", "## Глава 2"),
+    Greek ("Κεφάλαιο 1", "ΚΕΦΑΛΑΙΟ 12", "## Κεφάλαιο 2"),
+    Hebrew ("פרק 1", "פרק 12", "## פרק 2"),
+    Armenian ("Գլուխ 1", "ԳԼՈՒԽ 12", "## Գլուխ 2"),
+    Georgian ("თავი 1", "ᲗᲐᲕᲘ 12", "## თავი 2"),
     Korean ("제1장 총칙", "## 제4장 근로시간과 휴식"), and
     Persian ("فصل ۱", "فصل اول", "فصل بیست و یکم", "بخش ۲: مفاهیم",
-    "## فصل ۱: مقدمه", PDF-glued "فصل سی و چهارمخداحافظ…") heading styles — each
+    "## فصل ۱: مقدمه", PDF-glued "فصل سی و چهارمخداحافظ…"),
+    Arabic ("الفصل ١", "الفصل الأول", "الباب الثالث", "باب ٢") heading styles — each
     optionally preceded by a Markdown/AsciiDoc heading marker
     ("## Chapter 1" is a chapter heading just like "Chapter 1").
     """
-    match = _match_chapter_number(line)
+    match = _match_chapter_number(line, prev_line)
     if match is not None:
         return match
     # Second pass: a Markdown/AsciiDoc heading prefix ("## Chapter 1",
@@ -611,11 +1007,215 @@ def _chapter_number(line: str) -> int | None:
     # on the line start. Strip the prefix and retry so --mode technical
     # (Docling emits headings as Markdown) detects the same chapters as
     # plain-text extraction. (Issue #91)
+    #
+    # No previous line is passed and the line is marked as heading-marked: an
+    # explicit "#"/"==" prefix is a structural claim, so a period tail there
+    # ("## Chapter 6. Enums", "## Chapter 4. References are indicated by…") is
+    # trusted as written.
     s = line.strip()
     md = _MD_HEADING_PREFIX.match(s)
     if md:
-        return _match_chapter_number(s[md.end():])
+        return _match_chapter_number(s[md.end():], heading_marked=True)
     return None
+
+
+def _line_title_text(line: str) -> str:
+    """Normalize a source line to its heading title, if any."""
+    stripped = line.strip()
+    match = _ATX_HEADING.match(stripped)
+    return match.group(2).strip() if match else stripped
+
+
+_TOC_LEADER = re.compile(r"\.{3,}")
+_PAGE_CHAPTER_HEADER = re.compile(r"^\d+\s*\|\s*Chapter\s+\d", re.IGNORECASE)
+_CHAPTER_MARKER = re.compile(r"^\s*CHAPTER\s+\d+\s*$", re.IGNORECASE)
+_OUTLINE_CHAPTER_PREFIX = re.compile(r"^chapter\s+\d+[.:]?\s*", re.IGNORECASE)
+
+
+def _outline_bare_title(outline_title: str) -> str:
+    return _OUTLINE_CHAPTER_PREFIX.sub("", outline_title.strip(), count=1).strip()
+
+
+def _normalized_heading(line: str) -> str:
+    return _line_title_text(line).strip().rstrip(".").casefold()
+
+
+def _is_disqualified_chapter_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return True
+    if _PAGE_CHAPTER_HEADER.match(stripped):
+        return True
+    if _TOC_LEADER.search(stripped):
+        return True
+    return False
+
+
+def _chapter_start_at(lines: list[str], title_line: int) -> int:
+    if title_line > 0 and _CHAPTER_MARKER.match(lines[title_line - 1].strip()):
+        return title_line - 1
+    return title_line
+
+
+def _line_matches_outline_title(lines: list[str], index: int, outline_title: str) -> int | None:
+    """Return the 0-based start line if *outline_title* begins at *index*, else None."""
+    if _is_disqualified_chapter_line(lines[index]):
+        return None
+    bare = _outline_bare_title(outline_title)
+    full_cf = outline_title.strip().casefold()
+    bare_cf = bare.casefold()
+    line = lines[index].strip()
+    heading_cf = _normalized_heading(lines[index])
+
+    if heading_cf == bare_cf or heading_cf == full_cf or line.casefold() == bare_cf:
+        return _chapter_start_at(lines, index)
+
+    if index + 1 < len(lines) and not _is_disqualified_chapter_line(lines[index + 1]):
+        combined = f"{line} {lines[index + 1].strip()}".casefold()
+        if combined == bare_cf or combined == full_cf:
+            return _chapter_start_at(lines, index)
+
+    if _CHAPTER_MARKER.match(line):
+        for look in range(index + 1, min(index + 4, len(lines))):
+            if _is_disqualified_chapter_line(lines[look]):
+                continue
+            if _normalized_heading(lines[look]) == bare_cf:
+                return index
+            if look + 1 < len(lines) and not _is_disqualified_chapter_line(lines[look + 1]):
+                pair = f"{lines[look].strip()} {lines[look + 1].strip()}".casefold()
+                if pair == bare_cf:
+                    return index
+                # Long display titles can wrap onto a third line.
+                if look + 2 < len(lines) and not _is_disqualified_chapter_line(lines[look + 2]):
+                    triple = f"{pair} {lines[look + 2].strip().casefold()}"
+                    if triple == bare_cf:
+                        return index
+
+    # Letter-spaced headings: expanded character spacing in the source document
+    # makes pdftotext emit "C h ư ơn g 2 1  T i ê u ..." with irregular gaps,
+    # often wrapped onto a second line. Compare with all whitespace removed;
+    # exact equality still rejects ToC lines (leader + page number) and a
+    # shorter chapter number ("Chương 2" vs "C h ư ơn g 2 1 ...").
+    if not _looks_letter_spaced(line):
+        return None
+    full_sq = "".join(full_cf.split())
+    line_sq = "".join(line.casefold().split())
+    if line_sq == full_sq:
+        return _chapter_start_at(lines, index)
+    if (
+        index + 1 < len(lines)
+        and not _is_disqualified_chapter_line(lines[index + 1])
+        and line_sq + "".join(lines[index + 1].casefold().split()) == full_sq
+    ):
+        return _chapter_start_at(lines, index)
+    return None
+
+
+def _looks_letter_spaced(line: str) -> bool:
+    """True when many tokens are single characters ("C h ư ơn g 2 1 ...")."""
+    tokens = line.split()
+    singles = sum(1 for token in tokens if len(token) == 1)
+    return singles >= 3 and singles * 10 >= len(tokens) * 3
+
+
+def _find_outline_chapter_start(lines: list[str], title: str, start: int) -> int | None:
+    """0-based line index where the outline chapter begins in extracted text."""
+    for index in range(start, len(lines)):
+        found = _line_matches_outline_title(lines, index, title)
+        if found is not None:
+            return found
+    return None
+
+
+def _is_isolated_heading_line(lines: list[str], index: int) -> bool:
+    if not lines[index].strip():
+        return False
+    prev_blank = index == 0 or not lines[index - 1].strip()
+    next_blank = index + 1 >= len(lines) or not lines[index + 1].strip()
+    return prev_blank and next_blank
+
+
+def _is_chapter_content_boundary(
+    lines: list[str], index: int, range_end_titles: frozenset[str]
+) -> bool:
+    """True when a book- or part-level framing heading ends the chapter body."""
+    stripped = lines[index].strip()
+    if not stripped or _PAGE_CHAPTER_HEADER.match(stripped):
+        return False
+    heading_cf = _normalized_heading(lines[index])
+    # A line starting lowercase is a wrapped prose continuation ("contents."),
+    # not a front/end-matter heading such as "Contents" or "Index".
+    if heading_cf in range_end_titles and not stripped[0].islower():
+        return True
+    title = _line_title_text(lines[index])
+    if _PART_HEADER.match(title) or _NON_CHAPTER_PREFIX.match(title):
+        return _is_isolated_heading_line(lines, index)
+    return False
+
+
+def _first_chapter_boundary(
+    lines: list[str], start: int, limit: int, range_end_titles: frozenset[str]
+) -> int:
+    """Earliest line in [start, limit) that ends the preceding chapter body."""
+    for index in range(start, limit):
+        if _is_chapter_content_boundary(lines, index, range_end_titles):
+            return index
+    return limit
+
+
+def _range_end_title_keys(titles: list[str]) -> frozenset[str]:
+    return frozenset(_normalized_heading(title) for title in titles if title.strip())
+
+
+def _ground_check_lines(text: str) -> list[str]:
+    """Lines of *text* numbered the way tools/ground_check.py numbers them.
+
+    ground_check splits the source on form feeds and counts each page's lines
+    with splitlines(). splitlines() on the whole text would also break at every
+    form feed, adding a blank line per PDF page break and shifting every later
+    chapter range past the pages ground_check assigns to it. (Issue #425)
+    """
+    return [line for page in text.split("\f") for line in page.splitlines()]
+
+
+def chapter_line_ranges(
+    text: str,
+    chapter_titles: list[str],
+    *,
+    range_end_titles: list[str] | None = None,
+) -> list[dict[str, int | str]]:
+    """1-based inclusive line ranges for outline chapters in *text*."""
+    lines = _ground_check_lines(text)
+    end_keys = _range_end_title_keys(range_end_titles or [])
+    starts: list[tuple[str, int]] = []
+    cursor = 0
+    for title in chapter_titles:
+        line_index = _find_outline_chapter_start(lines, title, cursor)
+        if line_index is None:
+            print(
+                f"WARNING: chapter not found in extracted text: {title!r}",
+                file=sys.stderr,
+            )
+            continue
+        starts.append((title, line_index))
+        cursor = line_index + 1
+    if not starts:
+        return []
+
+    ranges: list[dict[str, int | str]] = []
+    for index, (title, start_line) in enumerate(starts):
+        next_start = starts[index + 1][1] if index + 1 < len(starts) else len(lines)
+        end_exclusive = _first_chapter_boundary(
+            lines, start_line + 1, next_start, end_keys
+        )
+        ranges.append(
+            {
+                "title": title,
+                "start_line": start_line + 1,
+                "end_line": end_exclusive,
+            }
+        )
+    return ranges
 
 
 def detect_structure(text: str) -> dict:
@@ -625,16 +1225,50 @@ def detect_structure(text: str) -> dict:
     from explicit "Chapter N"/"Capítulo N" headings, rejecting prose
     cross-references and numbered list items. Counting distinct numbers means a
     ToC entry and its body heading are not double-counted.
+
+    Lines inside closed code fences are skipped, the same guard
+    `_structural_chapter_count()` uses: a sample holding a diff
+    ("1  + use crate::trpl::StreamExt;") otherwise matched the numeric scan and
+    the count built from code lines won over the structural count. A period
+    tail is judged against the line above it so a wrapped cross-reference
+    ("...as we cover in / Chapter 6. Closures create types...") is not counted
+    while a heading on its own line still is. (Issue #237)
     """
     lines = text.splitlines()
+    fenced = _closed_fence_line_numbers(lines)
 
     headings = []
     numbers = set()
-    for line in lines:
-        num = _chapter_number(line)
+    part_headings = []
+    part_numbers = set()
+    # Last heading seen per chapter number, keyed in first-seen order. A book
+    # whose ToC and body both carry "Chapter 1. Title" produces two entries in
+    # `headings`; the later one is the body heading, and it is the clean title
+    # (a ToC row keeps its leader and page number, which `chapter_line_ranges`
+    # cannot match because `_is_disqualified_chapter_line` rejects leader rows).
+    numeric_titles: dict[int, str] = {}
+    part_titles: dict[int, str] = {}
+    prev = ""  # previous non-blank line; cleared by blanks and fences
+    for index, line in enumerate(lines):
+        if index in fenced:
+            prev = ""
+            continue
+        s = line.strip()
+        if not s:
+            prev = ""
+            continue
+        num = _chapter_number(line, prev)
         if num is not None:
-            numbers.add(num)
-            headings.append(line.strip())
+            title = _MD_HEADING_PREFIX.sub("", s)
+            if _PART_HEADER.match(title):
+                part_numbers.add(num)
+                part_headings.append(s)
+                part_titles[num] = s
+            else:
+                numbers.add(num)
+                headings.append(s)
+                numeric_titles[num] = s
+        prev = s
     numeric_count = len(numbers)
     # Fall back to structural (Markdown/AsciiDoc) headings only when no numeric
     # "Chapter N" headings were found, so books with real chapters are unaffected.
@@ -645,30 +1279,82 @@ def detect_structure(text: str) -> dict:
     # Every parser in this project already announces which method it used
     # ("Trying python-docx... OK"); this decision had the same shape and was
     # the only silent one.
+    structural_headings_for_titles: list[str] = []
     if numeric_count >= 2:
         chapters_detected = numeric_count
         chapters_method = "numeric"
+        chapter_headings_sample = headings[:10]
     else:
         # A single stray number (e.g. a Roman numeral inside an example paper
         # reproduced in the book, or a lone "Part 1") is not enough to suppress
         # the structural (Markdown/AsciiDoc) heading count, so course-style
         # books with "### Unit N" headings still get counted via max().
-        structural_count = _structural_chapter_count(text)
+        structural_headings = _structural_chapter_headings(text)
+        structural_headings_for_titles = structural_headings
+        structural_count = len(structural_headings)
+        # Parts group chapters and must not win the numeric branch ahead of
+        # the structural chapters inside them. Retain the old Part-only
+        # fallback when the extraction contains no other chapter evidence.
+        if not numeric_count and not structural_count:
+            numeric_count = len(part_numbers)
+            headings = part_headings
+            numeric_titles = part_titles
         chapters_detected = max(numeric_count, structural_count)
         chapters_method = (
             "structural" if structural_count > numeric_count
             else "numeric" if numeric_count
             else "none"
         )
+        chapter_headings_sample = (
+            structural_headings[:10]
+            if chapters_method == "structural"
+            else headings[:10]
+        )
 
     # Look for ToC indicators in the first ~30k chars (multilingual; see _TOC_PATTERN)
     has_toc = bool(_TOC_PATTERN.search(text[:30000]))
 
+    # The full title list (not the 10-item sample) is what `chapter_line_ranges`
+    # needs. Only the outline path used to publish it, so numeric/structural
+    # detection produced no `chapter_ranges` at all and Step 7 of SKILL.md fell
+    # back to grepping, which lands on ToC rows. (Issue #348)
+    chapter_titles = (
+        structural_headings_for_titles
+        if chapters_method == "structural"
+        else list(numeric_titles.values()) if chapters_method == "numeric"
+        else []
+    )
+
     return {
         "chapters_detected": chapters_detected,
         "chapters_method": chapters_method,
-        "chapter_headings_sample": headings[:10],
+        "chapter_headings_sample": chapter_headings_sample,
         "has_toc": has_toc,
+        **({"chapter_titles": chapter_titles} if chapter_titles else {}),
+    }
+
+
+def apply_pdf_outline(structure: dict, pdf_path: str) -> dict:
+    """Prefer the PDF's embedded outline over the text heuristics.
+
+    The text scan treats any short line starting with a number and two spaces
+    ("1  Introduction") as a chapter heading, so page-layout lines such as
+    numbered figure/listing captions and ToC rows inflate a technical book to
+    hundreds of "chapters". A publisher outline is authoritative; the
+    heuristics remain the fallback when the PDF has none.
+    """
+    titles = [t for t in pdf_outline_titles(pdf_path) if not _is_non_chapter_section(t)]
+    if len(titles) < 2:
+        return structure
+    all_titles = pdf_outline_all_titles(pdf_path)
+    range_end_titles = [t for t in all_titles if _is_non_chapter_section(t)]
+    return {
+        **structure,
+        "chapters_detected": len(titles),
+        "chapters_method": "outline",
+        "chapter_headings_sample": titles[:10],
+        "chapter_titles": titles,
+        "chapter_range_end_titles": range_end_titles,
     }
 
 
@@ -693,6 +1379,8 @@ def parse_arguments(argv: list[str]) -> tuple[list[str], str, str]:
             else:
                 i += 1
         elif arg == "--no-install-missing":
+            i += 1
+        elif arg == "--pdf-page-sidecar":
             i += 1
         elif arg.startswith("-"):
             print(f"WARNING: Unknown flag '{arg}' — ignoring it.", file=sys.stderr)
@@ -767,13 +1455,97 @@ def resolve_input_files(paths: list[str]) -> list[Path]:
     return unique_paths
 
 
+def _sha256_file(path: str) -> str:
+    """Streaming sha256 — constant memory for multi-GB sources."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def reuse_is_safe(current_inputs, metadata, current_mode):
+    """Decide whether an interrupted run's extraction workdir is safe to resume.
+
+    current_inputs: list of (path, fingerprint) — fingerprint is the sha256
+    hexdigest of each file as it exists NOW, recomputed by the caller
+    (hashlib.sha256(path.read_bytes()).hexdigest(); _sha256_file is available
+    for streaming on large files). Size is deliberately NOT part of matching:
+    metadata.json only records file_size_mb rounded to 2 decimals, so an
+    exact-size comparison is unimplementable — the fingerprint subsumes size
+    entirely.
+
+    metadata: the recorded run's metadata dict (parsed metadata.json).
+    current_mode: the extraction mode THIS run intends ("technical" or "text").
+
+    Returns (ok, reason). ok=True only when ALL hold:
+      - metadata["workdir"] exists and is a directory
+      - metadata["extraction_mode"] == current_mode
+      - the recorded sources match the current inputs one-to-one on
+        filename AND sha256 — the recomputed fingerprints vs the recorded ones
+    Anything else: (False, reason) — the caller must start a fresh
+    extraction (or ask the user when unsure), never resume.
+    """
+    if not isinstance(metadata, dict):
+        return False, "metadata.json unreadable or not an object"
+
+    workdir = metadata.get("workdir")
+    if not workdir or not os.path.isdir(workdir):
+        return False, "workdir missing or unreadable"
+
+    if metadata.get("extraction_mode") != current_mode:
+        return False, (
+            f"mode changed (recorded {metadata.get('extraction_mode')!r}, "
+            f"current is {current_mode!r})"
+        )
+
+    recorded = metadata.get("sources") or []
+    if len(recorded) != len(current_inputs):
+        return False, "sources changed"
+
+    current_pairs = [(Path(path).name, fingerprint) for path, fingerprint in current_inputs]
+    current_by_name = {}
+    for filename, fingerprint in current_pairs:
+        current_by_name.setdefault(filename, []).append(fingerprint)
+
+    recorded_pairs = []
+
+    for src in recorded:
+        filename = src.get("filename")
+        if filename not in current_by_name:
+            return False, f"sources changed (recorded {filename!r} is not in this run)"
+        recorded_hash = src.get("sha256")
+        if not recorded_hash:
+            return False, (
+                f"no recorded fingerprint for {filename} — legacy metadata "
+                "(recorded before fingerprints existed)"
+            )
+        recorded_pairs.append((filename, recorded_hash))
+
+    if recorded_pairs != current_pairs:
+        if Counter(recorded_pairs) == Counter(current_pairs):
+            return False, "sources reordered"
+
+        recorded_name_counts = Counter(filename for filename, _ in recorded_pairs)
+        current_name_counts = Counter(filename for filename, _ in current_pairs)
+        if all(count == 1 for count in recorded_name_counts.values()) and all(
+            count == 1 for count in current_name_counts.values()
+        ):
+            for filename, recorded_hash in recorded_pairs:
+                if recorded_hash != current_by_name[filename][0]:
+                    return False, f"content changed for {filename}"
+        return False, "sources changed"
+
+    return True, "workdir intact and all sources match the current inputs"
+
+
 def extract_single_file(input_path: Path, extraction_mode: str, install_mode: str) -> dict:
     """Extract text and metadata from a single file path."""
     input_str = str(input_path)
-    
+
     if not input_path.exists():
         raise ExtractionError(f"File not found: {input_str}")
-        
+
     ext = input_path.suffix.lower()
     document_format = ext.lstrip(".")
     
@@ -828,12 +1600,21 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
         
     text = ""
     method = ""
+    fallback_reason = None
     pages = 0
     pages_label = "sections"
     images_dropped = None
     
     if ext == ".epub":
         print(f"Extracting EPUB: {input_str}")
+        if extraction_mode == "technical":
+            fallback_reason = "format_not_supported_in_technical_mode"
+            print(
+                "WARNING: Technical mode is not supported for EPUB; "
+                "using the EPUB text extraction chain. "
+                "Layout-aware extraction was not used.",
+                file=sys.stderr,
+            )
         text = extract_with_ebooklib(input_str)
         if text and text.strip():
             method = "ebooklib"
@@ -853,13 +1634,9 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
                 )
         pages = count_epub_chapters(input_str)
         pages_label = "spine_items"
-        images_dropped = count_epub_images(input_str)
-        if images_dropped > _EPUB_IMAGE_NOTICE_THRESHOLD:
-            print(
-                f"  [warn] {input_path.name} contains {images_dropped} image(s); "
-                "their content is not extracted",
-                file=sys.stderr,
-            )
+        images_dropped = report_dropped_images(
+            input_path.name, count_epub_images(input_str)
+        )
     elif ext == ".pdf":
         print(f"Extracting PDF: {input_str}")
         if looks_image_only(input_str):
@@ -870,13 +1647,32 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
                 "  ocrmypdf input.pdf output.pdf"
             )
         if extraction_mode == "technical":
-            print("Mode: technical — using Docling (layout-aware)...", end=" ", flush=True)
-            text = extract_with_docling(input_str)
+            print("Mode: technical — using Docling (layout-aware)...")
+            try:
+                text = extract_with_docling(input_str)
+            except Exception as exc:
+                fallback_reason = "docling_failed"
+                print(
+                    f"WARNING: Docling failed ({type(exc).__name__}: {exc}); "
+                    "using the PDF text fallback chain.",
+                    file=sys.stderr,
+                )
+                text = None
             if text and text.strip():
                 method = "docling"
                 print("OK")
             else:
-                print("not available, falling back to pdftotext")
+                if fallback_reason is None:
+                    if text is None:
+                        fallback_reason = "docling_unavailable"
+                        detail = "Docling is unavailable"
+                    else:
+                        fallback_reason = "docling_empty"
+                        detail = "Docling produced no text"
+                    print(
+                        f"WARNING: {detail}; using the PDF text fallback chain.",
+                        file=sys.stderr,
+                    )
                 extraction_mode = "text"
                 
         if extraction_mode == "text" or not text:
@@ -914,6 +1710,9 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
                         
         pages = count_pages(input_str)
         pages_label = "pages"
+        images_dropped = report_dropped_images(
+            input_path.name, count_pdf_images(input_str)
+        )
     elif ext in TEXT_EXTENSIONS:
         print(f"Extracting text document: {input_str}")
         text = read_text_file(input_str)
@@ -966,18 +1765,27 @@ def extract_single_file(input_path: Path, extraction_mode: str, install_mode: st
 
     tokens = estimate_tokens(text)
     structure = detect_structure(text)
+    if ext == ".pdf":
+        structure = apply_pdf_outline(structure, input_str)
     print(
         f"  chapters: {structure['chapters_detected']} "
         f"({structure['chapters_method']})"
     )
-    file_size_mb = os.path.getsize(input_str) / (1024 * 1024)
-    
+    try:
+        file_size_mb = os.path.getsize(input_str) / (1024 * 1024)
+        file_sha256 = _sha256_file(input_str)
+    except OSError as exc:
+        raise ExtractionError(
+            f"Could not read file size for {input_path.name}: {exc}"
+        ) from exc
     return {
         "source_file": str(input_path.resolve()),
         "filename": input_path.name,
         "format": document_format,
         "extraction_method": method,
+        "fallback_reason": fallback_reason,
         "file_size_mb": round(file_size_mb, 2),
+        "sha256": file_sha256,
         pages_label: pages,
         "pages_label": pages_label,
         "pages": pages,
@@ -1016,6 +1824,76 @@ def prepare_output_dir(path: Path) -> None:
         path.mkdir(parents=True, mode=0o700)
 
 
+def write_pdf_page_sidecar(sources: list[dict], output_dir: Path) -> Path | None:
+    """Write opt-in physical-page evidence without changing legacy outputs.
+
+    pypdf's page text is a separate text-layer view, not a character-offset map
+    into ``full_text.txt``. When the main extractor differs, mark that explicitly.
+    A source whose hash changes between extraction and this pass gets no page
+    evidence, so citations cannot silently refer to a different PDF revision.
+    """
+    entries = []
+    for source in sources:
+        if source["format"] != "pdf":
+            continue
+        entry = {
+            "source_file": source["source_file"],
+            "source_sha256": source["sha256"],
+            "full_text_extraction_method": source["extraction_method"],
+            "page_text_extraction_method": "pypdf",
+            "status": "unavailable",
+            "pages": [],
+        }
+        try:
+            if _sha256_file(source["source_file"]) != source["sha256"]:
+                entry["reason"] = "source_changed_since_extraction"
+            else:
+                records = extract_pypdf_page_records(source["source_file"])
+                if _sha256_file(source["source_file"]) != source["sha256"]:
+                    entry["reason"] = "source_changed_during_page_extraction"
+                elif records is None:
+                    entry["reason"] = "pypdf_unavailable_or_failed"
+                else:
+                    entry["status"] = "ok"
+                    page_count_mismatch = bool(source["pages"] and len(records) != source["pages"])
+                    if page_count_mismatch:
+                        entry["low_confidence_reasons"] = ["page_count_mismatch"]
+                    for record in records:
+                        record["source_sha256"] = source["sha256"]
+                        if page_count_mismatch:
+                            record["low_confidence_reasons"].append("page_count_mismatch")
+                        if source["extraction_method"] != "pypdf":
+                            record["low_confidence_reasons"].append(
+                                "different_extractor_from_full_text"
+                            )
+                        record["requires_manual_review"] = bool(
+                            record["low_confidence_reasons"]
+                        )
+                    entry["pages"] = records
+        except OSError as exc:
+            entry["reason"] = f"source_unreadable: {type(exc).__name__}"
+        entries.append(entry)
+
+    payload = {"schema_version": 1, "sources": entries}
+    destination = output_dir / "pdf_pages.json"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=output_dir,
+            prefix=".pdf_pages-", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            json.dump(payload, stream, indent=2, ensure_ascii=False)
+            stream.write("\n")
+        os.replace(temporary, destination)
+    except OSError as exc:
+        print(f"  [warn] could not write PDF page sidecar: {exc}", file=sys.stderr)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        return None
+    return destination
+
+
 def print_intro() -> None:
     """Two lines of attribution at the start of every run.
 
@@ -1049,11 +1927,28 @@ def print_support_note() -> None:
     )
 
 
+STUDIO_URL = "github.com/virgiliojr94/book-to-skill/tree/master/ui"
+
+
+def print_studio_tip() -> None:
+    """One closing line pointing at the optional local web interface.
+
+    Printed after a successful run, for terminal and agent users who may not
+    know the Studio exists. Skipped when the Studio itself runs the extractor
+    (it sets BOOK_TO_SKILL_STUDIO=1). Written to stdout like the rest of the
+    closing report.
+    """
+    if os.environ.get("BOOK_TO_SKILL_STUDIO") == "1":
+        return
+    print(f"\n   Prefer a visual interface? Book-to-Skill Studio runs locally: {STUDIO_URL}")
+
+
 def print_usage() -> None:
     """Print standalone CLI usage."""
     print(
         "Usage: book-to-skill <path-to-document-folder-or-glob>... "
-        "[--mode technical|text] [--install-missing ask|yes|no]",
+        "[--mode technical|text] [--install-missing ask|yes|no] "
+        "[--pdf-page-sidecar]",
         file=sys.stderr,
     )
     print(
@@ -1113,12 +2008,24 @@ def main():
         for path, err in errors:
             print(f"  - {path.name}: {err}", file=sys.stderr)
         sys.exit(1)
+
+    # A caller can explicitly reuse a workdir. Remove old page evidence before
+    # replacing the corpus so a later run cannot expose pages from another PDF.
+    # If removal fails, leave the previous corpus and metadata untouched.
+    try:
+        (OUTPUT_DIR / "pdf_pages.json").unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"ERROR: Could not remove previous PDF page sidecar: {exc}", file=sys.stderr)
+        sys.exit(1)
         
     # Combine texts
     consolidated_text = "".join(combined_texts).strip()
     
-    # Write combined text
-    OUTPUT_TEXT.write_text(consolidated_text, encoding="utf-8")
+    # Preserve existing source line endings. On Windows, the default newline
+    # translation turns an extracted CRLF into CRCRLF and breaks setext headings
+    # when the persisted corpus is read back.
+    with OUTPUT_TEXT.open("w", encoding="utf-8", newline="\n") as output_file:
+        output_file.write(consolidated_text)
     
     # Consolidate metadata
     total_file_size_mb = sum(src["file_size_mb"] for src in extracted_sources)
@@ -1135,6 +2042,57 @@ def main():
     # headings and make the result depend on the source-path length.
     structure_text = "\n\n".join(src["text"] for src in extracted_sources)
     consolidated_structure = detect_structure(structure_text)
+    if len(extracted_sources) == 1 and extracted_sources[0]["chapters_method"] == "outline":
+        # The outline came from the file, not the text; a re-scan would lose it.
+        src = extracted_sources[0]
+        consolidated_structure.update(
+            {k: src[k] for k in (
+                "chapters_detected",
+                "chapters_method",
+                "chapter_headings_sample",
+                "chapter_titles",
+            ) if k in src}
+        )
+        chapter_titles = src.get("chapter_titles")
+        if chapter_titles:
+            end_titles = src.get("chapter_range_end_titles")
+            consolidated_structure["chapter_ranges"] = chapter_line_ranges(
+                consolidated_text,
+                chapter_titles,
+                range_end_titles=end_titles,
+            )
+    elif consolidated_structure.get("chapter_titles"):
+        # Numeric/structural detection ran on `structure_text`, whose line
+        # numbers do not line up with `consolidated_text` (the SOURCE banners
+        # are absent from the former), so the ranges have to be resolved by
+        # title search over the text that is actually written to
+        # full_text.txt. (Issue #348)
+        consolidated_structure["chapter_ranges"] = chapter_line_ranges(
+            consolidated_text,
+            consolidated_structure["chapter_titles"],
+        )
+    structural_sources = [
+        src for src in extracted_sources
+        if src["chapters_method"] == "structural" and src["chapters_detected"] >= 2
+    ]
+    if (
+        len(extracted_sources) > 1
+        and structural_sources
+        and all(src["chapters_method"] != "numeric" for src in extracted_sources)
+    ):
+        # Each source has already selected its own chapter depth. Re-scanning
+        # the joined corpus selects the H1 source titles instead when there are
+        # multiple books with H2 chapters (issue #272). A lone heading in a
+        # source may only be its title, so it is not added to the chapter count.
+        consolidated_structure["chapters_detected"] = sum(
+            src["chapters_detected"] for src in structural_sources
+        )
+        consolidated_structure["chapter_headings_sample"] = [
+            heading
+            for src in structural_sources
+            for heading in src["chapter_headings_sample"]
+        ][:10]
+        consolidated_structure["chapters_method"] = "structural"
     # has_toc is a per-source property, so it has to be combined per source
     # rather than re-derived from the corpus. detect_structure only scans the
     # first ~30k chars, because a table of contents sits in a book's front
@@ -1170,7 +2128,9 @@ def main():
                 "filename": src["filename"],
                 "format": src["format"],
                 "extraction_method": src["extraction_method"],
+                "fallback_reason": src["fallback_reason"],
                 "file_size_mb": src["file_size_mb"],
+                "sha256": src["sha256"],
                 "pages": src["pages"],
                 "pages_label": src["pages_label"],
                 "chars": src["chars"],
@@ -1179,6 +2139,23 @@ def main():
                 "images_dropped": src["images_dropped"],
                 "chapters_detected": src["chapters_detected"],
                 "chapters_method": src["chapters_method"],
+                "chapter_headings_sample": src["chapter_headings_sample"],
+                **(
+                    {"chapter_titles": src["chapter_titles"]}
+                    if "chapter_titles" in src
+                    else {}
+                ),
+                **(
+                    {
+                        "chapter_ranges": chapter_line_ranges(
+                            src["text"],
+                            src["chapter_titles"],
+                            range_end_titles=src.get("chapter_range_end_titles"),
+                        )
+                    }
+                    if "chapter_titles" in src
+                    else {}
+                ),
                 "has_toc": src["has_toc"]
             }
             for src in extracted_sources
@@ -1194,6 +2171,10 @@ def main():
     OUTPUT_META.write_text(
         json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+
+    page_sidecar = None
+    if "--pdf-page-sidecar" in sys.argv[1:]:
+        page_sidecar = write_pdf_page_sidecar(extracted_sources, OUTPUT_DIR)
     
     page_line = f"   Total Pages: {total_pages}"
     print("\nExtraction complete:")
@@ -1226,9 +2207,12 @@ def main():
     print(f"\n   Workdir -> {OUTPUT_DIR}")
     print(f"   Text    -> {OUTPUT_TEXT}")
     print(f"   Meta    -> {OUTPUT_META}")
+    if page_sidecar is not None:
+        print(f"   PDF pages -> {page_sidecar}")
     if errors:
         print(f"\n   WARNING: {len(errors)} source(s) skipped due to errors:")
         for path, err in errors:
             print(f"     - {path.name}: {err}")
     else:
+        print_studio_tip()
         print_support_note()

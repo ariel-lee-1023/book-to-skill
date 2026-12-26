@@ -10,6 +10,8 @@ Lenses:
   copilot  — GitHub Copilot CLI rules
   amp      — Sourcegraph Amp rules
   hermes   — Hermes Agent rules
+  openclaw — OpenClaw rules
+  opencode — OpenCode rules
 
 The SKILL.md format itself is an open standard
 (https://github.com/agentskills/agentskills) — `name` + `description` are the
@@ -24,8 +26,10 @@ Refs:
              https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-skills
   Amp        https://ampcode.com/manual#skills
   Hermes     https://hermes-agent.nousresearch.com/docs/user-guide/features/skills
+  OpenClaw   https://docs.openclaw.ai/tools/skills
+  OpenCode   https://opencode.ai/docs/skills
 
-Usage: python3 tools/validate_skill.py [--lens claude|copilot|amp|hermes] [path/to/SKILL.md]
+Usage: python3 tools/validate_skill.py [--lens claude|copilot|amp|hermes|openclaw|opencode] [path/to/SKILL.md]
 """
 import argparse
 import re
@@ -103,6 +107,43 @@ LENSES = {
             "lowercase letters/digits/hyphens/dots/underscores and start with a letter or digit"
         ),
     },
+    "openclaw": {
+        "label": "OpenClaw",
+        "tools": set(),
+        "recognized_keys": {
+            "name", "description", "allowed-tools", "license", "metadata",
+            "homepage", "user-invocable", "disable-model-invocation",
+            "command-dispatch", "command-tool", "command-arg-mode",
+        },
+        "reserved_name_words": set(),
+        "bash_tool_names": set(),
+        "unknown_tool_severity": "warn",
+        "enforces_allowed_tools": False,
+        "name_pattern": r"[a-z0-9][a-z0-9-]*",
+        "name_charset": "lowercase letters/digits/hyphens and start with a letter or digit",
+    },
+    "opencode": {
+        "label": "OpenCode",
+        "tools": set(),
+        # OpenCode recognizes only these five keys; unknown frontmatter is
+        # silently ignored (https://opencode.ai/docs/skills#write-frontmatter).
+        "recognized_keys": {
+            "name", "description", "license", "compatibility", "metadata",
+        },
+        "reserved_name_words": set(),
+        "bash_tool_names": set(),
+        "unknown_tool_severity": "warn",
+        # OpenCode grants tool access through `permission.skill` in
+        # opencode.json, not through `allowed-tools`.
+        "enforces_allowed_tools": False,
+        # Official pattern: 1-64 chars, lowercase alphanumeric with single
+        # hyphen separators (no leading/trailing `-`, no `--`, no dots or
+        # underscores). Stricter than the general Agent Skills default.
+        "name_pattern": r"[a-z0-9]+(-[a-z0-9]+)*",
+        "name_charset": (
+            "1-64 lowercase letters/digits with single hyphen separators"
+        ),
+    },
 }
 
 
@@ -115,9 +156,33 @@ def parse_frontmatter(text):
     return text[3:end].lstrip("\n"), text[end + 4:]
 
 
+_BLOCK_SCALAR = re.compile(r"^([|>])[+-]?[0-9]?[+-]?$")
+
+
 def get_scalar(fm, key):
-    m = re.search(rf"^{re.escape(key)}:\s*(.*)$", fm, re.MULTILINE)
-    return m.group(1).strip().strip('"').strip("'") if m else None
+    m = re.search(rf"^{re.escape(key)}:[ \t]*(.*)$", fm, re.MULTILINE)
+    if not m:
+        return None
+    value = m.group(1).strip()
+    block = _BLOCK_SCALAR.match(value)
+    if not block:
+        return value.strip('"').strip("'")
+    # Block scalar (`key: |` or `key: >`): the value is the indented lines that
+    # follow, not the indicator. Reading only the indicator made every block
+    # description look one character long, so the 1024-char cap never fired.
+    lines = []
+    for ln in fm[m.end():].splitlines()[1:]:
+        if ln.strip() and not ln[:1].isspace():
+            break
+        lines.append(ln)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    indent = min((len(ln) - len(ln.lstrip()) for ln in lines if ln.strip()), default=0)
+    lines = [ln[indent:] for ln in lines]
+    if block.group(1) == "|":
+        return "\n".join(lines)
+    # Folded (`>`): lines join with a space, blank lines become line breaks.
+    return "\n".join(" ".join(p.split("\n")) for p in "\n".join(lines).split("\n\n"))
 
 
 def get_list_items(fm, key):
@@ -248,4 +313,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
 

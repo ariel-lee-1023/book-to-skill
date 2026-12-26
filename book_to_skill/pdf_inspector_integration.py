@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from book_to_skill.exceptions import ExtractionError
+
 _MIN_NATIVE_CONFIDENCE = 0.90
 _INSPECTIONS: dict[str, dict[str, Any]] = {}
 
@@ -58,6 +60,41 @@ def inspect_pdf(path: str | Path) -> tuple[str | None, dict[str, Any] | None]:
 
     try:
         result = pdf_inspector.process_pdf(str(path))
+        pdf_type = _normalise_pdf_type(getattr(result, "pdf_type", None))
+        confidence = float(getattr(result, "confidence", 0.0) or 0.0)
+        pages_needing_ocr = list(getattr(result, "pages_needing_ocr", None) or [])
+        has_encoding_issues = bool(getattr(result, "has_encoding_issues", False))
+        markdown = getattr(result, "markdown", None)
+
+        native_markdown_trusted = bool(
+            isinstance(markdown, str)
+            and markdown.strip()
+            and pdf_type == "text_based"
+            and confidence >= _MIN_NATIVE_CONFIDENCE
+            and not pages_needing_ocr
+            and not has_encoding_issues
+        )
+
+        metadata: dict[str, Any] = {
+            "engine": "pdf-inspector",
+            "version": _package_version(),
+            "pdf_type": pdf_type,
+            "confidence": round(confidence, 4),
+            "native_markdown_trusted": native_markdown_trusted,
+            "pages_needing_ocr": pages_needing_ocr,
+            "ocr_reasons_by_page": _ocr_reasons(
+                getattr(result, "ocr_reasons_by_page", None)
+            ),
+            "pages_with_tables": list(
+                getattr(result, "pages_with_tables", None) or []
+            ),
+            "pages_with_columns": list(
+                getattr(result, "pages_with_columns", None) or []
+            ),
+            "has_encoding_issues": has_encoding_issues,
+            "is_complex_layout": bool(getattr(result, "is_complex_layout", False)),
+            "page_count": int(getattr(result, "page_count", 0) or 0),
+        }
     except Exception as exc:
         print(
             f"  [warn] pdf-inspector preflight failed: {type(exc).__name__}: {exc}",
@@ -65,37 +102,6 @@ def inspect_pdf(path: str | Path) -> tuple[str | None, dict[str, Any] | None]:
         )
         return None, None
 
-    pdf_type = _normalise_pdf_type(getattr(result, "pdf_type", None))
-    confidence = float(getattr(result, "confidence", 0.0) or 0.0)
-    pages_needing_ocr = list(getattr(result, "pages_needing_ocr", None) or [])
-    has_encoding_issues = bool(getattr(result, "has_encoding_issues", False))
-    markdown = getattr(result, "markdown", None)
-
-    native_markdown_trusted = bool(
-        isinstance(markdown, str)
-        and markdown.strip()
-        and pdf_type == "text_based"
-        and confidence >= _MIN_NATIVE_CONFIDENCE
-        and not pages_needing_ocr
-        and not has_encoding_issues
-    )
-
-    metadata: dict[str, Any] = {
-        "engine": "pdf-inspector",
-        "version": _package_version(),
-        "pdf_type": pdf_type,
-        "confidence": round(confidence, 4),
-        "native_markdown_trusted": native_markdown_trusted,
-        "pages_needing_ocr": pages_needing_ocr,
-        "ocr_reasons_by_page": _ocr_reasons(
-            getattr(result, "ocr_reasons_by_page", None)
-        ),
-        "pages_with_tables": list(getattr(result, "pages_with_tables", None) or []),
-        "pages_with_columns": list(getattr(result, "pages_with_columns", None) or []),
-        "has_encoding_issues": has_encoding_issues,
-        "is_complex_layout": bool(getattr(result, "is_complex_layout", False)),
-        "page_count": int(getattr(result, "page_count", 0) or 0),
-    }
     return (markdown if native_markdown_trusted else None), metadata
 
 
@@ -132,6 +138,8 @@ def _result_from_inspector(
     )
 
     structure = utils_module.detect_structure(text)
+    if hasattr(utils_module, "apply_pdf_outline"):
+        structure = utils_module.apply_pdf_outline(structure, str(input_path))
     print(
         f"  chapters: {structure['chapters_detected']} "
         f"({structure['chapters_method']})"
@@ -139,20 +147,40 @@ def _result_from_inspector(
 
     pages = inspection.get("page_count") or utils_module.count_pages(str(input_path))
     tokens = utils_module.estimate_tokens(text)
-    file_size_mb = os.path.getsize(input_path) / (1024 * 1024)
+    images_dropped = None
+    if hasattr(utils_module, "count_pdf_images") and hasattr(
+        utils_module, "report_dropped_images"
+    ):
+        images_dropped = utils_module.report_dropped_images(
+            input_path.name, utils_module.count_pdf_images(str(input_path))
+        )
+    try:
+        file_size_mb = os.path.getsize(input_path) / (1024 * 1024)
+        # Import lazily rather than reaching into the (possibly fake) utils
+        # namespace: existing tests pass a minimal SimpleNamespace as
+        # utils_module, and hashing is a pure function of the file on disk —
+        # it must not depend on which utils object the hook was installed with.
+        from book_to_skill.utils import _sha256_file
+        file_sha256 = _sha256_file(str(input_path))
+    except OSError as exc:
+        raise ExtractionError(
+            f"Could not read file size for {input_path.name}: {exc}"
+        ) from exc
 
     return {
         "source_file": str(input_path.resolve()),
         "filename": input_path.name,
         "format": "pdf",
         "extraction_method": "pdf-inspector",
+        "fallback_reason": None,
         "file_size_mb": round(file_size_mb, 2),
+        "sha256": file_sha256,
         "pages": pages,
         "pages_label": "pages",
         "chars": len(text),
         "words": len(text.split()),
         "estimated_tokens": tokens,
-        "images_dropped": None,
+        "images_dropped": images_dropped,
         "text": text,
         **structure,
     }
@@ -187,12 +215,15 @@ def install_pdf_inspector_hook(utils_module: Any | None = None) -> None:
         return
 
     def wrapped(input_path: Path, extraction_mode: str, install_mode: str) -> dict[str, Any]:
+        inspection_key = str(input_path.resolve())
+        _INSPECTIONS.pop(inspection_key, None)
+
         if not _looks_like_pdf(input_path):
             return original(input_path, extraction_mode, install_mode)
 
         markdown, inspection = inspect_pdf(input_path)
         if inspection is not None:
-            _INSPECTIONS[str(input_path.resolve())] = inspection
+            _INSPECTIONS[inspection_key] = inspection
 
         if extraction_mode == "text" and markdown and inspection:
             result = _result_from_inspector(utils_module, input_path, markdown, inspection)
@@ -258,3 +289,4 @@ def enrich_pdf_inspector_metadata(metadata_path: str | Path | None = None) -> No
 
 def _reset_state_for_tests() -> None:
     _INSPECTIONS.clear()
+
